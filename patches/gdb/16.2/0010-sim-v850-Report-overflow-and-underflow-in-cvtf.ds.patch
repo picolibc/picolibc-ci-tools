@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Parthiban Nallathambi <parthiban@linumiz.com>
+Date: Mon, 30 Nov 2026 13:21:25 +0530
+Subject: [PATCH 10/12] sim: v850: Report overflow and underflow in cvtf.ds
+
+cvtf.ds took the flags of a conversion to integer, so a double out of
+the single precision range set only the inexact flag. Take the flags of
+a floating point conversion, as cvtf.sd does.
+
+Signed-off-by: Parthiban Nallathambi <parthiban@linumiz.com>
+---
+ sim/testsuite/v850/fpu-cvtf.cgs | 27 +++++++++++++++++++++++++++
+ sim/v850/v850.igen              |  2 +-
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+ create mode 100644 sim/testsuite/v850/fpu-cvtf.cgs
+
+diff --git a/sim/testsuite/v850/fpu-cvtf.cgs b/sim/testsuite/v850/fpu-cvtf.cgs
+new file mode 100644
+index 00000000000..8eb40664db1
+--- /dev/null
++++ b/sim/testsuite/v850/fpu-cvtf.cgs
+@@ -0,0 +1,27 @@
++# v850 FPSR.XP after cvtf.ds with the exceptions disabled
++# mach: v850e3v5
++
++	.include "testutils.inc"
++
++	.macro	xp fpsr hi lo want
++	seti	\fpsr, r20
++	ldsr	r20, 6, 0
++	seti	\lo, r2
++	seti	\hi, r3
++	cvtf.ds	r2, r4
++	stsr	6, r21, 0
++	andi	0x1f, r21, r21
++	reg	r21, \want
++	.endm
++
++# exact: 1
++	xp	0x00020000, 0x3ff00000, 0x00000000, 0x00
++# inexact: 1 + 2^-52
++	xp	0x00020000, 0x3ff00000, 0x00000001, 0x01
++# overflow and inexact: 2^1000
++	xp	0x00020000, 0x7e700000, 0x00000000, 0x05
++# underflow and inexact, flushed: 2^-140
++	xp	0x00020000, 0x37300000, 0x00000000, 0x03
++	reg	r4, 0
++
++	pass
+diff --git a/sim/v850/v850.igen b/sim/v850/v850.igen
+index cab3c6d29fd..61efb7da086 100644
+--- a/sim/v850/v850.igen
++++ b/sim/v850/v850.igen
+@@ -2611,7 +2611,7 @@ rrrr,011111100011 + wwwww,10001010010:F_I:::cvtf_ds
+ 
+   status = v850_fpu_round_32 (&wop, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+ 
+-  check_cvt_fi (SD, status, 0);
++  check_cvt_ff (SD, status, 0);
+ 
+   sim_fpu_to32 (&GR[reg3], &wop);
+   TRACE_FP_RESULT_FPU1 (&wop);

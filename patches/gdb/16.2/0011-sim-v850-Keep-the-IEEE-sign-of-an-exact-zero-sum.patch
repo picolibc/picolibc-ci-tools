@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Parthiban Nallathambi <parthiban@linumiz.com>
+Date: Mon, 30 Nov 2026 13:21:58 +0530
+Subject: [PATCH 11/12] sim: v850: Keep the IEEE sign of an exact zero sum
+
+The add, subtract and fused multiply-add instructions returned +0 for an
+exact zero sum of operands with opposite signs in every rounding mode.
+The result is -0 when rounding down.
+
+Signed-off-by: Parthiban Nallathambi <parthiban@linumiz.com>
+---
+ sim/testsuite/v850/fpu-zero.cgs | 52 +++++++++++++++++++++++++++++++++
+ sim/v850/simops.c               | 25 ++++++++++++++++
+ sim/v850/simops.h               |  4 +++
+ sim/v850/v850.igen              | 24 +++++++--------
+ 4 files changed, 93 insertions(+), 12 deletions(-)
+ create mode 100644 sim/testsuite/v850/fpu-zero.cgs
+
+diff --git a/sim/testsuite/v850/fpu-zero.cgs b/sim/testsuite/v850/fpu-zero.cgs
+new file mode 100644
+index 00000000000..2ec410c19c6
+--- /dev/null
++++ b/sim/testsuite/v850/fpu-zero.cgs
+@@ -0,0 +1,52 @@
++# v850 sign of an exact zero sum in each rounding mode
++# mach: v850e3v5
++
++	.include "testutils.inc"
++
++	.macro	zero fpsr op r_a r_b want
++	seti	\fpsr, r20
++	ldsr	r20, 6, 0
++	seti	\r_a, r1
++	seti	\r_b, r2
++	\op	r2, r1, r3
++	reg	r3, \want
++	.endm
++
++# 1 - 1 is +0 except when rounding down
++	zero	0x00020000, subf.s, 0x3f800000, 0x3f800000, 0x00000000
++	zero	0x00060000, subf.s, 0x3f800000, 0x3f800000, 0x00000000
++	zero	0x000a0000, subf.s, 0x3f800000, 0x3f800000, 0x00000000
++	zero	0x000e0000, subf.s, 0x3f800000, 0x3f800000, 0x80000000
++# 1 + -1
++	zero	0x00020000, addf.s, 0x3f800000, 0xbf800000, 0x00000000
++	zero	0x000e0000, addf.s, 0x3f800000, 0xbf800000, 0x80000000
++# +0 + -0
++	zero	0x00020000, addf.s, 0x00000000, 0x80000000, 0x00000000
++	zero	0x000e0000, addf.s, 0x00000000, 0x80000000, 0x80000000
++# -0 + -0 keeps the sign in every mode
++	zero	0x00020000, addf.s, 0x80000000, 0x80000000, 0x80000000
++	zero	0x000a0000, addf.s, 0x80000000, 0x80000000, 0x80000000
++
++# 1 * 1 + -1
++	seti	0x000e0000, r20
++	ldsr	r20, 6, 0
++	seti	0x3f800000, r1
++	seti	0xbf800000, r3
++	fmaf.s	r1, r1, r3
++	reg	r3, 0x80000000
++	seti	0x00020000, r20
++	ldsr	r20, 6, 0
++	seti	0xbf800000, r3
++	fmaf.s	r1, r1, r3
++	reg	r3, 0x00000000
++
++# Double: 1 - 1 when rounding down
++	seti	0x000e0000, r20
++	ldsr	r20, 6, 0
++	mov	0, r10
++	seti	0x3ff00000, r11
++	subf.d	r10, r10, r12
++	reg	r12, 0
++	reg	r13, 0x80000000
++
++	pass
+diff --git a/sim/v850/simops.c b/sim/v850/simops.c
+index cd53d37be71..a18306dda7a 100644
+--- a/sim/v850/simops.c
++++ b/sim/v850/simops.c
+@@ -2886,6 +2886,31 @@ v850_fpu_round_64 (sim_fpu *f, sim_fpu_round round, sim_fpu_denorm denorm)
+   return status ? status : sim_fpu_round_64 (f, round, denorm);
+ }
+ 
++/* An exact zero sum of operands with opposite signs is -0 when rounding
++   down and +0 otherwise.  */
++
++int
++v850_fpu_add (sim_fpu *f, const sim_fpu *l, const sim_fpu *r,
++	      sim_fpu_round round)
++{
++  int status = sim_fpu_add (f, l, r);
++
++  if (sim_fpu_is_zero (f) && l->sign != r->sign)
++    f->sign = round == sim_fpu_round_down;
++  return status;
++}
++
++int
++v850_fpu_sub (sim_fpu *f, const sim_fpu *l, const sim_fpu *r,
++	      sim_fpu_round round)
++{
++  int status = sim_fpu_sub (f, l, r);
++
++  if (sim_fpu_is_zero (f) && l->sign == r->sign)
++    f->sign = round == sim_fpu_round_down;
++  return status;
++}
++
+ void
+ update_fpsr (SIM_DESC sd, sim_fpu_status status, unsigned int mask, unsigned int double_op_p)
+ {
+diff --git a/sim/v850/simops.h b/sim/v850/simops.h
+index 3b19e99d917..eb64a8aefef 100644
+--- a/sim/v850/simops.h
++++ b/sim/v850/simops.h
+@@ -111,6 +111,10 @@ extern void v850_fpu_32to (sim_fpu *, uint32_t);
+ extern void v850_fpu_232to (sim_fpu *, uint32_t, uint32_t);
+ extern int v850_fpu_round_32 (sim_fpu *, sim_fpu_round, sim_fpu_denorm);
+ extern int v850_fpu_round_64 (sim_fpu *, sim_fpu_round, sim_fpu_denorm);
++extern int v850_fpu_add (sim_fpu *, const sim_fpu *, const sim_fpu *,
++			 sim_fpu_round);
++extern int v850_fpu_sub (sim_fpu *, const sim_fpu *, const sim_fpu *,
++			 sim_fpu_round);
+ 
+ 
+ /*
+diff --git a/sim/v850/v850.igen b/sim/v850/v850.igen
+index 61efb7da086..dd049ae6cb6 100644
+--- a/sim/v850/v850.igen
++++ b/sim/v850/v850.igen
+@@ -2434,7 +2434,7 @@ rrrr,0111111,RRRR,0 + wwww,010001110000:F_I:::addf_d
+   v850_fpu_232to (&wop2, GR[reg2e+1], GR[reg2e]);
+   TRACE_FP_INPUT_FPU2 (&wop1, &wop2);
+ 
+-  status = sim_fpu_add (&ans, &wop1, &wop2);
++  status = v850_fpu_add (&ans, &wop1, &wop2, FPSR_GET_ROUND());
+   status |= v850_fpu_round_64 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+ 
+   update_fpsr (SD, status, FPSR_XEV | FPSR_XEI | FPSR_XEO | FPSR_XEU, 1);
+@@ -2456,7 +2456,7 @@ rrrrr,111111,RRRRR + wwwww,10001100000:F_I:::addf_s
+   v850_fpu_32to (&wop2, GR[reg2]);
+   TRACE_FP_INPUT_FPU2 (&wop1, &wop2);
+ 
+-  status = sim_fpu_add (&ans, &wop1, &wop2);
++  status = v850_fpu_add (&ans, &wop1, &wop2, FPSR_GET_ROUND());
+   status |= v850_fpu_round_32 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+ 
+   update_fpsr (SD, status, FPSR_XEV | FPSR_XEI | FPSR_XEO | FPSR_XEU, 0);
+@@ -2844,7 +2844,7 @@ rrrrr,111111,RRRRR + wwwww,101,W,00,WWWW,0:F_I:::maddf_s
+ 
+   status = sim_fpu_mul (&ans, &wop1, &wop2);
+   wop1 = ans;
+-  status |= sim_fpu_add (&ans, &wop1, &wop3);
++  status |= v850_fpu_add (&ans, &wop1, &wop3, FPSR_GET_ROUND());
+   status |= v850_fpu_round_64 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+ 
+   update_fpsr (SD, status, FPSR_XEV | FPSR_XEI | FPSR_XEO | FPSR_XEU, 0);
+@@ -2868,7 +2868,7 @@ rrrrr,111111,RRRRR + wwwww,10011100000:F_I:::fmaf_s
+ 
+   status = sim_fpu_mul (&ans, &wop1, &wop2);
+   wop1 = ans;
+-  status |= sim_fpu_add (&ans, &wop1, &wop3);
++  status |= v850_fpu_add (&ans, &wop1, &wop3, FPSR_GET_ROUND());
+   status |= v850_fpu_round_32 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+ 
+   update_fpsr (SD, status, FPSR_XEV | FPSR_XEI | FPSR_XEO | FPSR_XEU, 0);
+@@ -3045,7 +3045,7 @@ rrrrr,111111,RRRRR + wwwww,101,W,01,WWWW,0:F_I:::msubf_s
+   status = sim_fpu_mul (&ans, &wop1, &wop2);
+   status |= v850_fpu_round_64 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+   wop1 = ans;
+-  status |= sim_fpu_sub (&ans, &wop1, &wop3);
++  status |= v850_fpu_sub (&ans, &wop1, &wop3, FPSR_GET_ROUND());
+   status |= v850_fpu_round_64 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+ 
+   update_fpsr (SD, status, FPSR_XEV | FPSR_XEI | FPSR_XEO | FPSR_XEU, 0);
+@@ -3069,7 +3069,7 @@ rrrrr,111111,RRRRR + wwwww,10011100010:F_I:::fmsf_s
+ 
+   status = sim_fpu_mul (&ans, &wop1, &wop2);
+   wop1 = ans;
+-  status |= sim_fpu_sub (&ans, &wop1, &wop3);
++  status |= v850_fpu_sub (&ans, &wop1, &wop3, FPSR_GET_ROUND());
+   status |= v850_fpu_round_32 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+ 
+   update_fpsr (SD, status, FPSR_XEV | FPSR_XEI | FPSR_XEO | FPSR_XEU, 0);
+@@ -3186,7 +3186,7 @@ rrrrr,111111,RRRRR + wwwww,101,W,10,WWWW,0:F_I:::nmaddf_s
+ 
+   status = sim_fpu_mul (&ans, &wop1, &wop2);
+   wop1 = ans;
+-  status |= sim_fpu_add (&ans, &wop1, &wop3);
++  status |= v850_fpu_add (&ans, &wop1, &wop3, FPSR_GET_ROUND());
+   status |= v850_fpu_round_64 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+   wop1 = ans;
+   status |= sim_fpu_neg (&ans, &wop1);
+@@ -3212,7 +3212,7 @@ rrrrr,111111,RRRRR + wwwww,10011100100:F_I:::fnmaf_s
+ 
+   status = sim_fpu_mul (&ans, &wop1, &wop2);
+   wop1 = ans;
+-  status |= sim_fpu_add (&ans, &wop1, &wop3);
++  status |= v850_fpu_add (&ans, &wop1, &wop3, FPSR_GET_ROUND());
+   status |= v850_fpu_round_32 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+   wop1 = ans;
+   status |= sim_fpu_neg (&ans, &wop1);
+@@ -3239,7 +3239,7 @@ rrrrr,111111,RRRRR + wwwww,101,W,11,WWWW,0:F_I:::nmsubf_s
+   status = sim_fpu_mul (&ans, &wop1, &wop2);
+   status |= v850_fpu_round_64 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+   wop1 = ans;
+-  status |= sim_fpu_sub (&ans, &wop1, &wop3);
++  status |= v850_fpu_sub (&ans, &wop1, &wop3, FPSR_GET_ROUND());
+   status |= v850_fpu_round_64 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+   wop1 = ans;
+   status |= sim_fpu_neg (&ans, &wop1);
+@@ -3265,7 +3265,7 @@ rrrrr,111111,RRRRR + wwwww,10011100110:F_I:::fnmsf_s
+ 
+   status = sim_fpu_mul (&ans, &wop1, &wop2);
+   wop1 = ans;
+-  status |= sim_fpu_sub (&ans, &wop1, &wop3);
++  status |= v850_fpu_sub (&ans, &wop1, &wop3, FPSR_GET_ROUND());
+   status |= v850_fpu_round_32 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+   wop1 = ans;
+   status |= sim_fpu_neg (&ans, &wop1);
+@@ -3421,7 +3421,7 @@ rrrr,0111111,RRRR,0 + wwww,010001110010:F_I:::subf.d
+   v850_fpu_232to (&wop2, GR[reg2e+1], GR[reg2e]);
+   TRACE_FP_INPUT_FPU2 (&wop1, &wop2);
+ 
+-  status = sim_fpu_sub (&ans, &wop2, &wop1);
++  status = v850_fpu_sub (&ans, &wop2, &wop1, FPSR_GET_ROUND());
+   status |= v850_fpu_round_64 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+ 
+   update_fpsr (SD, status, FPSR_XEV | FPSR_XEI | FPSR_XEO | FPSR_XEU, 1);
+@@ -3443,7 +3443,7 @@ rrrrr,111111,RRRRR + wwwww,10001100010:F_I:::subf.s
+   v850_fpu_32to (&wop2, GR[reg2]);
+   TRACE_FP_INPUT_FPU2 (&wop1, &wop2);
+ 
+-  status = sim_fpu_sub (&ans, &wop2, &wop1);
++  status = v850_fpu_sub (&ans, &wop2, &wop1, FPSR_GET_ROUND());
+   status |= v850_fpu_round_32 (&ans, FPSR_GET_ROUND(), sim_fpu_denorm_underflow_inexact);
+ 
+   update_fpsr (SD, status, FPSR_XEV | FPSR_XEI | FPSR_XEO | FPSR_XEU, 0);

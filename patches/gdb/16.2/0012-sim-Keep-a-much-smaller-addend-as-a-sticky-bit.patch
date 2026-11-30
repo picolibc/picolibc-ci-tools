@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Parthiban Nallathambi <parthiban@linumiz.com>
+Date: Mon, 30 Nov 2026 14:00:19 +0530
+Subject: [PATCH 12/12] sim: Keep a much smaller addend as a sticky bit
+
+sim_fpu_add and sim_fpu_sub returned the larger operand when the
+exponents differed by the fraction width or more. Rounding up or down
+then ignored the smaller operand, so 1 + 2^-100 rounded up gave 1.
+Keep the smaller operand as a sticky bit instead.
+
+Signed-off-by: Parthiban Nallathambi <parthiban@linumiz.com>
+---
+ sim/common/sim-fpu.c              | 37 ++++++++++---------------------
+ sim/testsuite/v850/fpu-sticky.cgs | 37 +++++++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+), 25 deletions(-)
+ create mode 100644 sim/testsuite/v850/fpu-sticky.cgs
+
+diff --git a/sim/common/sim-fpu.c b/sim/common/sim-fpu.c
+index 237de89753b..e7f0eca21fa 100644
+--- a/sim/common/sim-fpu.c
++++ b/sim/common/sim-fpu.c
+@@ -1076,18 +1076,12 @@ sim_fpu_add (sim_fpu *f,
+     uint64_t lfraction;
+     uint64_t rfraction;
+     /* use exp of larger */
+-    if (shift >= NR_FRAC_GUARD)
+-      {
+-	/* left has much bigger magnitude */
+-	*f = *l;
+-	return sim_fpu_status_inexact;
+-      }
+-    if (shift <= - NR_FRAC_GUARD)
+-      {
+-	/* right has much bigger magnitude */
+-	*f = *r;
+-	return sim_fpu_status_inexact;
+-      }
++    /* A much smaller operand still decides a directed rounding, so
++       keep it as a sticky bit.  */
++    if (shift > NR_FRAC_GUARD)
++      shift = NR_FRAC_GUARD;
++    if (shift < - NR_FRAC_GUARD)
++      shift = - NR_FRAC_GUARD;
+     lfraction = l->fraction;
+     rfraction = r->fraction;
+     if (shift > 0)
+@@ -1209,19 +1203,12 @@ sim_fpu_sub (sim_fpu *f,
+     uint64_t lfraction;
+     uint64_t rfraction;
+     /* use exp of larger */
+-    if (shift >= NR_FRAC_GUARD)
+-      {
+-	/* left has much bigger magnitude */
+-	*f = *l;
+-	return sim_fpu_status_inexact;
+-      }
+-    if (shift <= - NR_FRAC_GUARD)
+-      {
+-	/* right has much bigger magnitude */
+-	*f = *r;
+-	f->sign = !r->sign;
+-	return sim_fpu_status_inexact;
+-      }
++    /* A much smaller operand still decides a directed rounding, so
++       keep it as a sticky bit.  */
++    if (shift > NR_FRAC_GUARD)
++      shift = NR_FRAC_GUARD;
++    if (shift < - NR_FRAC_GUARD)
++      shift = - NR_FRAC_GUARD;
+     lfraction = l->fraction;
+     rfraction = r->fraction;
+     if (shift > 0)
+diff --git a/sim/testsuite/v850/fpu-sticky.cgs b/sim/testsuite/v850/fpu-sticky.cgs
+new file mode 100644
+index 00000000000..ec027f2baa4
+--- /dev/null
++++ b/sim/testsuite/v850/fpu-sticky.cgs
+@@ -0,0 +1,37 @@
++# v850 directed rounding with a much smaller second operand
++# mach: v850e3v5
++
++	.include "testutils.inc"
++
++	.macro	add fpsr op r_a r_b want
++	seti	\fpsr, r20
++	ldsr	r20, 6, 0
++	seti	\r_a, r1
++	seti	\r_b, r2
++	\op	r2, r1, r3
++	reg	r3, \want
++	.endm
++
++# 1 + 2^-100
++	add	0x00020000, addf.s, 0x3f800000, 0x0d800000, 0x3f800000
++	add	0x00060000, addf.s, 0x3f800000, 0x0d800000, 0x3f800000
++	add	0x000a0000, addf.s, 0x3f800000, 0x0d800000, 0x3f800001
++	add	0x000e0000, addf.s, 0x3f800000, 0x0d800000, 0x3f800000
++# 2^-100 + 1, the larger operand second
++	add	0x000a0000, addf.s, 0x0d800000, 0x3f800000, 0x3f800001
++# 1 - 2^-100
++	add	0x00020000, subf.s, 0x3f800000, 0x0d800000, 0x3f800000
++	add	0x00060000, subf.s, 0x3f800000, 0x0d800000, 0x3f7fffff
++	add	0x000a0000, subf.s, 0x3f800000, 0x0d800000, 0x3f800000
++	add	0x000e0000, subf.s, 0x3f800000, 0x0d800000, 0x3f7fffff
++
++# 2^-100 * 1 + 1 when rounding up
++	seti	0x000a0000, r20
++	ldsr	r20, 6, 0
++	seti	0x0d800000, r1
++	seti	0x3f800000, r2
++	seti	0x3f800000, r3
++	fmaf.s	r1, r2, r3
++	reg	r3, 0x3f800001
++
++	pass
