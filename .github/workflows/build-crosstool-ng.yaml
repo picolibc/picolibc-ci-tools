@@ -15,6 +15,7 @@ on:
       - 'patches/gcc/**'
       - 'patches/gdb/**'
       - 'scripts/merge_config.sh'
+      - 'scripts/verify_sources.sh'
   pull_request:
     branches:
       - main
@@ -27,6 +28,7 @@ on:
       - 'patches/gcc/**'
       - 'patches/gdb/**'
       - 'scripts/merge_config.sh'
+      - 'scripts/verify_sources.sh'
   workflow_dispatch:
 
 # When a PR is updated, cancel the jobs from the previous version. Merges
@@ -41,24 +43,18 @@ permissions:
 env:
   CT_NG_REF: 70c2b00ad79a0a21a48e5a0eedc9f91c374af21d
   PLATFORM: "linux-amd64"
+  # Release caching the source tarballs, so builds don't depend on the
+  # upstream mirrors
+  SOURCES_TAG: "sources"
 
 jobs:
-  build-toolchains:
+  # Find the source tarballs every toolchain needs, take each one from
+  # the release cache when its digest matches crosstool-ng's, download
+  # the rest, and pass the verified set to the toolchain builds
+  sources:
     runs-on: ubuntu-26.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - toolchain: avr
-          - toolchain: lm32-unknown-elf
-          - toolchain: loongarch64-unknown-elf
-          - toolchain: m68k-unknown-elf
-          - toolchain: rx-zephyr-elf
-          - toolchain: or1k-unknown-elf
-          - toolchain: msp430-unknown-elf
-          - toolchain: nios2-zephyr-elf
-          - toolchain: sh-unknown-elf
-          - toolchain: v850-unknown-elf
+    outputs:
+      toolchains: ${{ steps.toolchains.outputs.toolchains }}
 
     steps:
       - uses: actions/checkout@v4
@@ -67,11 +63,109 @@ jobs:
         with:
           ref: ${{ env.CT_NG_REF }}
 
+      - name: List toolchains
+        id: toolchains
+        run: |
+          echo "toolchains=$(ls configs/crosstool-ng | grep -vx local.config | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch cached sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p cache src
+          gh release download "$SOURCES_TAG" -R "${{ github.repository }}" -D cache ||
+            echo "No cached sources yet"
+
+      - name: Verify cached sources
+        run: |
+          : > invalid
+          for f in cache/*; do
+            [ -f "$f" ] || continue
+            read -r status name < <(./scripts/verify_sources.sh crosstool-ng/packages "$f")
+            echo "$status $name"
+            case "$status" in
+            ok) mv "$f" src/ ;;
+            bad) echo "$name" >> invalid ;;
+            esac
+          done
+
+      - name: Download missing sources
+        env:
+          TOOLCHAINS: ${{ steps.toolchains.outputs.toolchains }}
+        run: |
+          export CONFIG_=CT_
+          toolchains=$(echo "$TOOLCHAINS" | jq -r '.[]')
+          for toolchain in $toolchains; do
+            ./scripts/merge_config.sh -m ./configs/crosstool-ng/$toolchain ./configs/crosstool-ng/local.config
+            ct-ng defconfig DEFCONFIG=.config
+            ct-ng source
+          done
+          ls .build/tarballs > needed
+          test -s needed
+
+      - name: Check sources
+        run: |
+          mkdir -p sources
+          while read -r name; do
+            cp "src/$name" sources/
+          done < needed
+          ./scripts/verify_sources.sh crosstool-ng/packages sources/*
+
+      - name: Upload sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: crosstool-ng-sources
+          path: sources
+
+      # The builds use the artifact; a failure here only leaves the cache
+      # for the next run to fill
+      - name: Update the release cache
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="${{ github.repository }}"
+          gh release view "$SOURCES_TAG" -R "$repo" > /dev/null 2>&1 ||
+            gh release create "$SOURCES_TAG" -R "$repo" --target "${{ github.sha }}" --latest=false \
+              --title "Source tarballs" \
+              --notes "Source tarballs used by the crosstool-ng builds"
+          while read -r name; do
+            gh release delete-asset "$SOURCES_TAG" "$name" -R "$repo" -y
+          done < invalid
+          have=$(gh release view "$SOURCES_TAG" -R "$repo" --json assets -q '.assets[].name')
+          for f in sources/*; do
+            if ! printf '%s\n' "$have" | grep -qxF "$(basename "$f")"; then
+              gh release upload "$SOURCES_TAG" -R "$repo" "$f"
+            fi
+          done
+
+  build-toolchains:
+    needs: sources
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ${{ fromJSON(needs.sources.outputs.toolchains) }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/crosstool-ng
+        with:
+          ref: ${{ env.CT_NG_REF }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: crosstool-ng-sources
+          path: src
+
       - name: Build toolchain
         run: |
-          mkdir -p src
           export CONFIG_=CT_
           ./scripts/merge_config.sh -m ./configs/crosstool-ng/${{ matrix.toolchain }} ./configs/crosstool-ng/local.config
+          # Use only the verified sources
+          echo "CT_FORBID_DOWNLOAD=y" >> .config
           ct-ng defconfig DEFCONFIG=.config
           ct-ng show-config
           ct-ng build V=2
