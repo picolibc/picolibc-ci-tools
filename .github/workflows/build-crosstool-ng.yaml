@@ -8,6 +8,7 @@ on:
       - '*'
     paths:
       - '.github/workflows/build-crosstool-ng.yaml'
+      - '.github/actions/crosstool-ng/**'
       - 'configs/crosstool-ng/**'
       - 'patches/binutils/**'
       - 'patches/crosstool-ng/**'
@@ -19,6 +20,7 @@ on:
       - main
     paths:
       - '.github/workflows/build-crosstool-ng.yaml'
+      - '.github/actions/crosstool-ng/**'
       - 'configs/crosstool-ng/**'
       - 'patches/binutils/**'
       - 'patches/crosstool-ng/**'
@@ -61,31 +63,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: "prereq Linux"
-        run: |
-          sudo apt-get install -y gperf help2man libtool-bin
-
-      - uses: actions/checkout@v4
+      - uses: ./.github/actions/crosstool-ng
         with:
-          repository: crosstool-ng/crosstool-ng
           ref: ${{ env.CT_NG_REF }}
-          path: crosstool-ng
-
-      - name: "Apply patches"
-        run: |
-          cd crosstool-ng
-          if [ -d "${{ github.workspace }}/patches/crosstool-ng" ] && [ "$(ls -A ${{ github.workspace }}/patches/crosstool-ng)" ]; then
-            git apply ${{ github.workspace }}/patches/crosstool-ng/*.patch
-          fi
-
-      - name: Build crosstool-ng
-        run: |
-          cd crosstool-ng
-          ./bootstrap
-          ./configure --prefix="${{ github.workspace }}/.local/"
-          make
-          make install
-          echo "${{ github.workspace }}/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build toolchain
         run: |

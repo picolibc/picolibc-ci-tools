@@ -1,0 +1,39 @@
+name: Build crosstool-ng
+description: Build crosstool-ng with the local patches and add it to PATH
+
+inputs:
+  ref:
+    description: crosstool-ng commit to build
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: "prereq Linux"
+      shell: bash
+      run: |
+        sudo apt-get install -y gperf help2man libtool-bin
+
+    - uses: actions/checkout@v4
+      with:
+        repository: crosstool-ng/crosstool-ng
+        ref: ${{ inputs.ref }}
+        path: crosstool-ng
+
+    - name: "Apply patches"
+      shell: bash
+      run: |
+        cd crosstool-ng
+        if [ -d "${{ github.workspace }}/patches/crosstool-ng" ] && [ "$(ls -A ${{ github.workspace }}/patches/crosstool-ng)" ]; then
+          git apply ${{ github.workspace }}/patches/crosstool-ng/*.patch
+        fi
+
+    - name: Build crosstool-ng
+      shell: bash
+      run: |
+        cd crosstool-ng
+        ./bootstrap
+        ./configure --prefix="${{ github.workspace }}/.local/"
+        make
+        make install
+        echo "${{ github.workspace }}/.local/bin" >> "$GITHUB_PATH"
