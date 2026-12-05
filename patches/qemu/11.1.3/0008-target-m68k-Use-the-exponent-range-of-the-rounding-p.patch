@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Keith Packard <keithp@keithp.com>
+Date: Sat, 5 Dec 2026 17:30:51 +0000
+Subject: [PATCH 8/9] target/m68k: Use the exponent range of the rounding
+ precision
+
+When rounding to single or double precision, either from the FPCR
+rounding precision or in the FSxxx/FDxxx instructions of the 68040 and
+68060, the result is rounded to the selected precision in both mantissa
+and exponent (MC68881/MC68882 User's Manual, 6.1.5 Underflow). QEMU
+used softfloat's floatx80 rounding precision, which only shortens the
+mantissa as on x87, so results below or above the single or double
+range were neither denormalized nor overflowed and raised neither UNFL
+nor OVFL. For example, FSMUL of 2^-149 by 1.5 gave 1.5 * 2^-149 instead
+of 2^-148 with UNFL and INEX2, and FSMUL of 2^100 by 2^100 gave 2^200
+instead of infinity.
+
+Compute these results in extended precision rounded to odd and then
+round to the target format, which is correctly rounded and raises the
+right exceptions. A zero result is exact, so recompute it in the
+selected rounding mode to get the sign of a zero sum right. FSGLMUL and
+FSGLDIV keep the extended exponent range, as documented.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Keith Packard <keithp@keithp.com>
+---
+ target/m68k/fpu_helper.c | 158 +++++++++++++++++++++++++--------------
+ 1 file changed, 102 insertions(+), 56 deletions(-)
+
+diff --git a/target/m68k/fpu_helper.c b/target/m68k/fpu_helper.c
+index ecefd59cc8..016f0e3b2a 100644
+--- a/target/m68k/fpu_helper.c
++++ b/target/m68k/fpu_helper.c
+@@ -276,6 +276,62 @@ void HELPER(fp_bsun)(CPUM68KState *env)
+         set_floatx80_rounding_precision(old, &env->fp_status);  \
+     } while (0)
+ 
++/*
++ * Round to single or double precision, including the exponent range.
++ * softfloat's floatx80 rounding precision only shortens the mantissa,
++ * as on x87, but the 68881 also uses the exponent range of the selected
++ * precision (MC68881/MC68882 USER'S MANUAL, 6.1.5 Underflow).
++ */
++static floatx80 round_to_prec(floatx80 a, FloatX80RoundPrec prec,
++                              float_status *status)
++{
++    if (floatx80_is_any_nan(a)) {
++        return a;
++    }
++    switch (prec) {
++    case floatx80_precision_s:
++        return float32_to_floatx80(floatx80_to_float32(a, status), status);
++    case floatx80_precision_d:
++        return float64_to_floatx80(floatx80_to_float64(a, status), status);
++    default:
++        return a;
++    }
++}
++
++/*
++ * Evaluate expr rounded to prec. For single and double, compute the
++ * result in extended precision rounded to odd and then round that to
++ * the target format; the extra bits make the second rounding correct
++ * and it raises the right exceptions.
++ */
++#define PREC_OP(prec, expr)                                             \
++    ({                                                                  \
++        float_status *s_ = &env->fp_status;                             \
++        FloatX80RoundPrec prec_ = (prec);                               \
++        floatx80 r_;                                                    \
++        if (prec_ == floatx80_precision_x) {                            \
++            r_ = (expr);                                                \
++        } else {                                                        \
++            FloatX80RoundPrec old_prec_ =                               \
++                get_floatx80_rounding_precision(s_);                    \
++            FloatRoundMode old_mode_ = get_float_rounding_mode(s_);     \
++            set_floatx80_rounding_precision(floatx80_precision_x, s_);  \
++            set_float_rounding_mode(float_round_to_odd, s_);            \
++            r_ = (expr);                                                \
++            set_float_rounding_mode(old_mode_, s_);                     \
++            if (floatx80_is_zero(r_)) {                                 \
++                /* exact; the sign of a zero sum depends on the mode */ \
++                r_ = (expr);                                            \
++            }                                                           \
++            r_ = round_to_prec(r_, prec_, s_);                          \
++            set_floatx80_rounding_precision(old_prec_, s_);             \
++        }                                                               \
++        r_;                                                             \
++    })
++
++/* The rounding precision selected in FPCR */
++#define FPCR_PREC get_floatx80_rounding_precision(&env->fp_status)
++
+ /*
+  * Round to the selected precision. A signaling NaN raises SNAN and
+  * becomes a quiet NaN; MC68881/MC68882 USER'S MANUAL, 4.5.4 NANs.
+@@ -307,135 +363,126 @@ void HELPER(fstorex)(CPUM68KState *env, FPReg *res, FPReg *val)
+ 
+ void HELPER(fmove)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    res->d = fp_round(val->d, &env->fp_status);
++    res->d = PREC_OP(FPCR_PREC, fp_round(val->d, &env->fp_status));
+ }
+ 
+ void HELPER(fsround)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    PREC_BEGIN(floatx80_precision_s);
+-    res->d = fp_round(val->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_s,
++                     fp_round(val->d, &env->fp_status));
+ }
+ 
+ void HELPER(fdround)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    PREC_BEGIN(floatx80_precision_d);
+-    res->d = fp_round(val->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_d,
++                     fp_round(val->d, &env->fp_status));
+ }
+ 
+ void HELPER(fsqrt)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    res->d = floatx80_sqrt(val->d, &env->fp_status);
++    res->d = PREC_OP(FPCR_PREC, floatx80_sqrt(val->d, &env->fp_status));
+ }
+ 
+ void HELPER(fssqrt)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    PREC_BEGIN(floatx80_precision_s);
+-    res->d = floatx80_sqrt(val->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_s,
++                     floatx80_sqrt(val->d, &env->fp_status));
+ }
+ 
+ void HELPER(fdsqrt)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    PREC_BEGIN(floatx80_precision_d);
+-    res->d = floatx80_sqrt(val->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_d,
++                     floatx80_sqrt(val->d, &env->fp_status));
+ }
+ 
+ void HELPER(fabs)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    res->d = fp_round(floatx80_abs(val->d), &env->fp_status);
++    res->d = PREC_OP(FPCR_PREC,
++                     fp_round(floatx80_abs(val->d), &env->fp_status));
+ }
+ 
+ void HELPER(fsabs)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    PREC_BEGIN(floatx80_precision_s);
+-    res->d = fp_round(floatx80_abs(val->d), &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_s,
++                     fp_round(floatx80_abs(val->d), &env->fp_status));
+ }
+ 
+ void HELPER(fdabs)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    PREC_BEGIN(floatx80_precision_d);
+-    res->d = fp_round(floatx80_abs(val->d), &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_d,
++                     fp_round(floatx80_abs(val->d), &env->fp_status));
+ }
+ 
+ void HELPER(fneg)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    res->d = fp_round(floatx80_chs(val->d), &env->fp_status);
++    res->d = PREC_OP(FPCR_PREC,
++                     fp_round(floatx80_chs(val->d), &env->fp_status));
+ }
+ 
+ void HELPER(fsneg)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    PREC_BEGIN(floatx80_precision_s);
+-    res->d = fp_round(floatx80_chs(val->d), &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_s,
++                     fp_round(floatx80_chs(val->d), &env->fp_status));
+ }
+ 
+ void HELPER(fdneg)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    PREC_BEGIN(floatx80_precision_d);
+-    res->d = fp_round(floatx80_chs(val->d), &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_d,
++                     fp_round(floatx80_chs(val->d), &env->fp_status));
+ }
+ 
+ void HELPER(fadd)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    res->d = floatx80_add(val0->d, val1->d, &env->fp_status);
++    res->d = PREC_OP(FPCR_PREC,
++                     floatx80_add(val0->d, val1->d, &env->fp_status));
+ }
+ 
+ void HELPER(fsadd)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    PREC_BEGIN(floatx80_precision_s);
+-    res->d = floatx80_add(val0->d, val1->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_s,
++                     floatx80_add(val0->d, val1->d, &env->fp_status));
+ }
+ 
+ void HELPER(fdadd)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    PREC_BEGIN(floatx80_precision_d);
+-    res->d = floatx80_add(val0->d, val1->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_d,
++                     floatx80_add(val0->d, val1->d, &env->fp_status));
+ }
+ 
+ void HELPER(fsub)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    res->d = floatx80_sub(val1->d, val0->d, &env->fp_status);
++    res->d = PREC_OP(FPCR_PREC,
++                     floatx80_sub(val1->d, val0->d, &env->fp_status));
+ }
+ 
+ void HELPER(fssub)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    PREC_BEGIN(floatx80_precision_s);
+-    res->d = floatx80_sub(val1->d, val0->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_s,
++                     floatx80_sub(val1->d, val0->d, &env->fp_status));
+ }
+ 
+ void HELPER(fdsub)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    PREC_BEGIN(floatx80_precision_d);
+-    res->d = floatx80_sub(val1->d, val0->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_d,
++                     floatx80_sub(val1->d, val0->d, &env->fp_status));
+ }
+ 
+ void HELPER(fmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    res->d = floatx80_mul(val0->d, val1->d, &env->fp_status);
++    res->d = PREC_OP(FPCR_PREC,
++                     floatx80_mul(val0->d, val1->d, &env->fp_status));
+ }
+ 
+ void HELPER(fsmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    PREC_BEGIN(floatx80_precision_s);
+-    res->d = floatx80_mul(val0->d, val1->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_s,
++                     floatx80_mul(val0->d, val1->d, &env->fp_status));
+ }
+ 
+ void HELPER(fdmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    PREC_BEGIN(floatx80_precision_d);
+-    res->d = floatx80_mul(val0->d, val1->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_d,
++                     floatx80_mul(val0->d, val1->d, &env->fp_status));
+ }
+ 
+ void HELPER(fsglmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+@@ -454,21 +501,20 @@ void HELPER(fsglmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ 
+ void HELPER(fdiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    res->d = floatx80_div(val1->d, val0->d, &env->fp_status);
++    res->d = PREC_OP(FPCR_PREC,
++                     floatx80_div(val1->d, val0->d, &env->fp_status));
+ }
+ 
+ void HELPER(fsdiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    PREC_BEGIN(floatx80_precision_s);
+-    res->d = floatx80_div(val1->d, val0->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_s,
++                     floatx80_div(val1->d, val0->d, &env->fp_status));
+ }
+ 
+ void HELPER(fddiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    PREC_BEGIN(floatx80_precision_d);
+-    res->d = floatx80_div(val1->d, val0->d, &env->fp_status);
+-    PREC_END();
++    res->d = PREC_OP(floatx80_precision_d,
++                     floatx80_div(val1->d, val0->d, &env->fp_status));
+ }
+ 
+ void HELPER(fsgldiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)

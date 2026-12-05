@@ -1,0 +1,364 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Keith Packard <keithp@keithp.com>
+Date: Sat, 5 Dec 2026 17:30:51 +0000
+Subject: [PATCH 6/9] target/m68k: Report FPU exceptions as the 68881 does
+
+The FPSR has an exception status byte (EXC) describing the exceptions
+raised by the most recent floating-point operation, and an accrued
+exception byte (AEXC) collecting them. QEMU only modelled AEXC, mapped
+the softfloat flags onto it directly, and got several of the rules
+wrong. Following the MC68881/MC68882 User's Manual:
+
+ - Keep the softfloat flags for the current operation only. Each
+   floating-point operation, other than FMOVE/FMOVEM of control
+   registers and FMOVEM of data registers, first accrues the previous
+   operation's exceptions into env->fpsr and clears EXC. Reading FPSR
+   combines env->fpsr with the current flags; writing FPSR replaces
+   env->fpsr and clears the flags.
+
+ - Accrue with the rules in 2.3.3: IOP = SNAN | OPERR | BSUN,
+   UNFL = UNFL & INEX2, INEX = INEX1 | INEX2 | OVFL. Distinguish SNAN
+   from OPERR with float_flag_invalid_snan, which the m68k
+   transcendental code now raises for signaling NaN operands too.
+
+ - Detect tininess before rounding (6.1.5 Underflow). QEMU used the
+   softfloat default of after rounding, so a result which rounds up to
+   the smallest normal number did not report underflow.
+
+ - FCMP sets SNAN for a signaling NaN operand, but a quiet NaN only
+   sets the NAN condition code (4.5.4 NANs). QEMU used a signaling
+   compare, so comparing a quiet NaN raised invalid even for == and !=.
+   The invalid exception for ordered comparisons comes from the
+   conditional instructions instead: the IEEE nonaware predicates (those
+   with bit 4 set) set BSUN, and so IOP, when the NAN condition code is
+   set (4.4 Conditional Test Definitions). Implement that for FBcc, FScc
+   and FTRAPcc. The BSUN trap is still not implemented.
+
+ - FREM computed the quotient for the FPSR quotient byte by dividing
+   and converting to an integer with the guest float_status, raising
+   INEX2 (or OPERR for a large quotient) on top of the exceptions of the
+   remainder itself. Get the quotient rounded to zero from
+   floatx80_modrem on a scratch float_status, as FMOD does, and add one
+   when the IEEE remainder differs from the modulo remainder. This also
+   keeps the low quotient bits exact for quotients too large for an
+   int32.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Keith Packard <keithp@keithp.com>
+---
+ target/m68k/cpu.c        |   7 +++
+ target/m68k/cpu.h        |  19 ++++++
+ target/m68k/fpu_helper.c | 127 ++++++++++++++++++++++++---------------
+ target/m68k/helper.h     |   2 +
+ target/m68k/softfloat.c  |   2 +-
+ target/m68k/translate.c  |   8 ++-
+ 6 files changed, 115 insertions(+), 50 deletions(-)
+
+diff --git a/target/m68k/cpu.c b/target/m68k/cpu.c
+index 9ad3057d91..b5bd9dd3de 100644
+--- a/target/m68k/cpu.c
++++ b/target/m68k/cpu.c
+@@ -131,6 +131,13 @@ static void m68k_cpu_reset_hold(Object *obj, ResetType type)
+      * preceding paragraph for nonsignaling NaNs.
+      */
+     set_float_2nan_prop_rule(float_2nan_prop_ab, &env->fp_status);
++    /*
++     * MC68881/MC68882 USER'S MANUAL, 6.1.5 Underflow: underflow is
++     * detected when the intermediate result exponent is too small
++     * for the selected rounding precision, before rounding.
++     */
++    set_float_detect_tininess(float_tininess_before_rounding,
++                              &env->fp_status);
+     /* Default NaN: sign bit clear, all frac bits set */
+     set_float_default_nan_pattern(0b01111111, &env->fp_status);
+     /*
+diff --git a/target/m68k/cpu.h b/target/m68k/cpu.h
+index 7cf3791108..3f39034877 100644
+--- a/target/m68k/cpu.h
++++ b/target/m68k/cpu.h
+@@ -441,6 +441,25 @@ typedef enum {
+ #define FPSR_QT_MASK  0x00ff0000
+ #define FPSR_QT_SHIFT 16
+ 
++/* Exception Status */
++#define FPSR_EXC_MASK  0x0000ff00
++#define FPSR_EXC_BSUN  0x00008000 /* Branch/Set on Unordered */
++#define FPSR_EXC_SNAN  0x00004000 /* Signaling Not-A-Number */
++#define FPSR_EXC_OPERR 0x00002000 /* Operand Error */
++#define FPSR_EXC_OVFL  0x00001000 /* Overflow */
++#define FPSR_EXC_UNFL  0x00000800 /* Underflow */
++#define FPSR_EXC_DZ    0x00000400 /* Divide by Zero */
++#define FPSR_EXC_INEX2 0x00000200 /* Inexact Operation */
++#define FPSR_EXC_INEX1 0x00000100 /* Inexact Decimal Input */
++
++/* Accrued Exception */
++#define FPSR_AEXC_MASK 0x000000f8
++#define FPSR_AEXC_IOP  0x00000080 /* Invalid Operation */
++#define FPSR_AEXC_OVFL 0x00000040 /* Overflow */
++#define FPSR_AEXC_UNFL 0x00000020 /* Underflow */
++#define FPSR_AEXC_DZ   0x00000010 /* Divide by Zero */
++#define FPSR_AEXC_INEX 0x00000008 /* Inexact */
++
+ /* Floating-Point Control Register */
+ /* Rounding mode */
+ #define FPCR_RND_MASK   0x0030
+diff --git a/target/m68k/fpu_helper.c b/target/m68k/fpu_helper.c
+index f49f841d48..14d1282e55 100644
+--- a/target/m68k/fpu_helper.c
++++ b/target/m68k/fpu_helper.c
+@@ -163,58 +163,70 @@ void HELPER(set_fpcr)(CPUM68KState *env, uint32_t val)
+     cpu_m68k_set_fpcr(env, val);
+ }
+ 
+-/* Convert host exception flags to cpu_m68k form.  */
+-static int cpu_m68k_exceptbits_from_host(int host_bits)
++/*
++ * The softfloat exception flags hold the exceptions raised by the
++ * current (or most recent) floating-point operation; env->fpsr holds
++ * everything else, including the accrued exceptions of earlier
++ * operations.
++ */
++
++/* Convert host exception flags to the FPSR exception status byte.  */
++static uint32_t cpu_m68k_exc_from_host(int host_bits)
+ {
+-    int target_bits = 0;
++    uint32_t exc = 0;
+ 
+-    if (host_bits & float_flag_invalid) {
+-        target_bits |= 0x80;
++    if (host_bits & float_flag_invalid_snan) {
++        exc |= FPSR_EXC_SNAN;
++    } else if (host_bits & float_flag_invalid) {
++        exc |= FPSR_EXC_OPERR;
+     }
+     if (host_bits & float_flag_overflow) {
+-        target_bits |= 0x40;
++        exc |= FPSR_EXC_OVFL;
+     }
+     if (host_bits & (float_flag_underflow | float_flag_output_denormal_flushed)) {
+-        target_bits |= 0x20;
++        exc |= FPSR_EXC_UNFL;
+     }
+     if (host_bits & float_flag_divbyzero) {
+-        target_bits |= 0x10;
++        exc |= FPSR_EXC_DZ;
+     }
+     if (host_bits & float_flag_inexact) {
+-        target_bits |= 0x08;
++        exc |= FPSR_EXC_INEX2;
+     }
+-    return target_bits;
++    return exc;
+ }
+ 
+-/* Convert cpu_m68k exception flags to target form.  */
+-static int cpu_m68k_exceptbits_to_host(int target_bits)
++/*
++ * Compute the accrued exception bits for an exception status byte.
++ * MC68881/MC68882 USER'S MANUAL, 2.3.3 FPSR Accrued Exception Byte.
++ */
++static uint32_t cpu_m68k_aexc_from_exc(uint32_t exc)
+ {
+-    int host_bits = 0;
++    uint32_t aexc = 0;
+ 
+-    if (target_bits & 0x80) {
+-        host_bits |= float_flag_invalid;
++    if (exc & (FPSR_EXC_BSUN | FPSR_EXC_SNAN | FPSR_EXC_OPERR)) {
++        aexc |= FPSR_AEXC_IOP;
+     }
+-    if (target_bits & 0x40) {
+-        host_bits |= float_flag_overflow;
++    if (exc & FPSR_EXC_OVFL) {
++        aexc |= FPSR_AEXC_OVFL;
+     }
+-    if (target_bits & 0x20) {
+-        host_bits |= float_flag_underflow;
++    if ((exc & FPSR_EXC_UNFL) && (exc & FPSR_EXC_INEX2)) {
++        aexc |= FPSR_AEXC_UNFL;
+     }
+-    if (target_bits & 0x10) {
+-        host_bits |= float_flag_divbyzero;
++    if (exc & FPSR_EXC_DZ) {
++        aexc |= FPSR_AEXC_DZ;
+     }
+-    if (target_bits & 0x08) {
+-        host_bits |= float_flag_inexact;
++    if (exc & (FPSR_EXC_INEX1 | FPSR_EXC_INEX2 | FPSR_EXC_OVFL)) {
++        aexc |= FPSR_AEXC_INEX;
+     }
+-    return host_bits;
++    return aexc;
+ }
+ 
+ uint32_t cpu_m68k_get_fpsr(CPUM68KState *env)
+ {
+     int host_flags = get_float_exception_flags(&env->fp_status);
+-    int target_flags = cpu_m68k_exceptbits_from_host(host_flags);
+-    int except = (env->fpsr & ~(0xf8)) | target_flags;
+-    return except;
++    uint32_t exc = cpu_m68k_exc_from_host(host_flags);
++
++    return env->fpsr | exc | cpu_m68k_aexc_from_exc(exc);
+ }
+ 
+ uint32_t HELPER(get_fpsr)(CPUM68KState *env)
+@@ -225,9 +237,7 @@ uint32_t HELPER(get_fpsr)(CPUM68KState *env)
+ void cpu_m68k_set_fpsr(CPUM68KState *env, uint32_t val)
+ {
+     env->fpsr = val;
+-
+-    int host_flags = cpu_m68k_exceptbits_to_host((int) env->fpsr);
+-    set_float_exception_flags(host_flags, &env->fp_status);
++    set_float_exception_flags(0, &env->fp_status);
+ }
+ 
+ void HELPER(set_fpsr)(CPUM68KState *env, uint32_t val)
+@@ -235,6 +245,27 @@ void HELPER(set_fpsr)(CPUM68KState *env, uint32_t val)
+     cpu_m68k_set_fpsr(env, val);
+ }
+ 
++/*
++ * Start a floating-point operation: accrue the exceptions of the
++ * previous operation and clear the exception status byte.
++ */
++void HELPER(fp_begin)(CPUM68KState *env)
++{
++    env->fpsr = cpu_m68k_get_fpsr(env) & ~FPSR_EXC_MASK;
++    set_float_exception_flags(0, &env->fp_status);
++}
++
++/*
++ * A conditional test using an IEEE nonaware predicate with the NAN
++ * condition code set signals BSUN; no other exception bit changes.
++ */
++void HELPER(fp_bsun)(CPUM68KState *env)
++{
++    if (env->fpsr & FPSR_CC_A) {
++        env->fpsr |= FPSR_EXC_BSUN | FPSR_AEXC_IOP;
++    }
++}
++
+ #define PREC_BEGIN(prec)                                        \
+     do {                                                        \
+         FloatX80RoundPrec old =                                 \
+@@ -440,7 +471,8 @@ void HELPER(fcmp)(CPUM68KState *env, FPReg *val0, FPReg *val1)
+ {
+     FloatRelation float_compare;
+ 
+-    float_compare = floatx80_compare(val1->d, val0->d, &env->fp_status);
++    /* Only a signaling NaN raises an exception */
++    float_compare = floatx80_compare_quiet(val1->d, val0->d, &env->fp_status);
+     env->fpsr = (env->fpsr & ~FPSR_CC_MASK) | float_comp_to_cc(float_compare);
+ }
+ 
+@@ -609,26 +641,25 @@ void HELPER(fmod)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ 
+ void HELPER(frem)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
+-    FPReg fp_quot;
+-    floatx80 fp_rem;
+-
+-    fp_rem = floatx80_rem(val1->d, val0->d, &env->fp_status);
+-    if (!floatx80_is_any_nan(fp_rem)) {
+-        /* Use local temporary fp_status to set different rounding mode */
+-        float_status fp_status = env->fp_status;
+-        uint32_t quotient;
+-        int sign;
+-
+-        /* Calculate quotient directly using round to nearest mode */
+-        set_float_rounding_mode(float_round_nearest_even, &fp_status);
+-        fp_quot.d = floatx80_div(val1->d, val0->d, &fp_status);
++    float_status mod_status = env->fp_status;
++    uint64_t quotient;
++    floatx80 rem, mod;
++    int sign = extractFloatx80Sign(val1->d) ^ extractFloatx80Sign(val0->d);
+ 
+-        sign = extractFloatx80Sign(fp_quot.d);
+-        quotient = floatx80_to_int32(floatx80_abs(fp_quot.d), &env->fp_status);
++    rem = floatx80_rem(val1->d, val0->d, &env->fp_status);
++    if (!floatx80_is_any_nan(rem)) {
++        /*
++         * The quotient rounded to zero comes from the modulo remainder;
++         * when the IEEE remainder differs from that, it was rounded up.
++         */
++        mod = floatx80_modrem(val1->d, val0->d, true, &quotient,
++                              &mod_status);
++        if (mod.high != rem.high || mod.low != rem.low) {
++            quotient++;
++        }
+         make_quotient(env, sign, quotient);
+     }
+-
+-    res->d = fp_rem;
++    res->d = rem;
+ }
+ 
+ void HELPER(fgetexp)(CPUM68KState *env, FPReg *res, FPReg *val)
+diff --git a/target/m68k/helper.h b/target/m68k/helper.h
+index 0bda8f8152..95d7b9a0d1 100644
+--- a/target/m68k/helper.h
++++ b/target/m68k/helper.h
+@@ -56,6 +56,8 @@ DEF_HELPER_4(fsgldiv, void, env, fp, fp, fp)
+ DEF_HELPER_FLAGS_3(fcmp, TCG_CALL_NO_RWG, void, env, fp, fp)
+ DEF_HELPER_2(set_fpsr, void, env, i32)
+ DEF_HELPER_1(get_fpsr, i32, env)
++DEF_HELPER_FLAGS_1(fp_begin, TCG_CALL_NO_RWG, void, env)
++DEF_HELPER_FLAGS_1(fp_bsun, TCG_CALL_NO_RWG, void, env)
+ DEF_HELPER_FLAGS_2(set_fpcr, TCG_CALL_NO_RWG, void, env, i32)
+ DEF_HELPER_FLAGS_2(ftst, TCG_CALL_NO_RWG, void, env, fp)
+ DEF_HELPER_3(fconst, void, env, fp, i32)
+diff --git a/target/m68k/softfloat.c b/target/m68k/softfloat.c
+index 99c2dcbe8c..a0041ee72c 100644
+--- a/target/m68k/softfloat.c
++++ b/target/m68k/softfloat.c
+@@ -31,7 +31,7 @@
+ static floatx80 propagateFloatx80NaNOneArg(floatx80 a, float_status *status)
+ {
+     if (floatx80_is_signaling_nan(a, status)) {
+-        float_raise(float_flag_invalid, status);
++        float_raise(float_flag_invalid | float_flag_invalid_snan, status);
+         a = floatx80_silence_nan(a, status);
+     }
+ 
+diff --git a/target/m68k/translate.c b/target/m68k/translate.c
+index 138c89d3e5..3f18757281 100644
+--- a/target/m68k/translate.c
++++ b/target/m68k/translate.c
+@@ -4948,6 +4948,7 @@ DISAS_INSN(fpu)
+             /* fmovecr */
+             TCGv rom_offset = tcg_constant_i32(opmode);
+             cpu_dest = gen_fp_ptr(REG(ext, 7));
++            gen_helper_fp_begin(tcg_env);
+             gen_helper_fconst(tcg_env, cpu_dest, rom_offset);
+             return;
+         }
+@@ -4955,6 +4956,7 @@ DISAS_INSN(fpu)
+     case 3: /* fmove out */
+         cpu_src = gen_fp_ptr(REG(ext, 7));
+         opsize = ext_opsize(ext, 10);
++        gen_helper_fp_begin(tcg_env);
+         if (gen_ea_fp(env, s, insn, opsize, cpu_src,
+                       EA_STORE, IS_USER(s)) == -1) {
+             gen_addr_fault(s);
+@@ -4973,6 +4975,7 @@ DISAS_INSN(fpu)
+         gen_op_fmovem(env, s, insn, ext);
+         return;
+     }
++    gen_helper_fp_begin(tcg_env);
+     if (ext & (1 << 14)) {
+         /* Source effective address.  */
+         opsize = ext_opsize(ext, 10);
+@@ -5171,7 +5174,10 @@ static void gen_fcc_cond(DisasCompare *c, DisasContext *s, int cond)
+     TCGv fpsr;
+     int imm = 0;
+ 
+-    /* TODO: Raise BSUN exception.  */
++    /* TODO: Take the BSUN trap when enabled in FPCR.  */
++    if (cond & 0x10) {
++        gen_helper_fp_bsun(tcg_env);
++    }
+     fpsr = tcg_temp_new();
+     gen_load_fcr(s, fpsr, M68K_FPSR);
+     c->v1 = fpsr;

@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Keith Packard <keithp@keithp.com>
+Date: Sat, 5 Dec 2026 17:30:51 +0000
+Subject: [PATCH 7/9] target/m68k: Handle signaling NaN operands as the 68881
+ does
+
+A signaling NaN operand sets SNAN and is converted to a quiet NaN; only
+FMOVEM can put a signaling NaN in a floating-point register
+(MC68881/MC68882 User's Manual, 4.5.4 NANs, 6.1.2 Signaling
+Not-a-Number). Several operations got this wrong:
+
+ - FMOVE to a floating-point register is an arithmetic operation whose
+   result is rounded to the selected rounding precision, but QEMU
+   copied the register without looking at it.
+
+ - FABS, FNEG and their single and double rounding variants used
+   floatx80_round, which passes a signaling NaN through without
+   raising invalid, and FTST did not look for signaling NaNs at all.
+
+ - FMOVE to memory in extended format copied the register bits, so a
+   signaling NaN was stored without setting SNAN and kept its signaling
+   bit, unlike the single and double formats.
+
+ - FLOGN, FLOG2, FLOG10 and FLOGNP1 discarded the result of
+   propagateFloatx80NaNOneArg and fell through to the infinity
+   handling, returning +infinity for a NaN operand (or a default NaN
+   with invalid raised for a negative NaN).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Keith Packard <keithp@keithp.com>
+---
+ target/m68k/fpu_helper.c | 54 ++++++++++++++++++++++++++++++++++------
+ target/m68k/helper.h     |  2 ++
+ target/m68k/softfloat.c  |  8 +++---
+ target/m68k/translate.c  | 18 +++-----------
+ 4 files changed, 55 insertions(+), 27 deletions(-)
+
+diff --git a/target/m68k/fpu_helper.c b/target/m68k/fpu_helper.c
+index 14d1282e55..ecefd59cc8 100644
+--- a/target/m68k/fpu_helper.c
++++ b/target/m68k/fpu_helper.c
+@@ -276,17 +276,51 @@ void HELPER(fp_bsun)(CPUM68KState *env)
+         set_floatx80_rounding_precision(old, &env->fp_status);  \
+     } while (0)
+ 
++/*
++ * Round to the selected precision. A signaling NaN raises SNAN and
++ * becomes a quiet NaN; MC68881/MC68882 USER'S MANUAL, 4.5.4 NANs.
++ */
++static floatx80 fp_round(floatx80 a, float_status *status)
++{
++    if (floatx80_is_signaling_nan(a, status)) {
++        float_raise(float_flag_invalid | float_flag_invalid_snan, status);
++        return floatx80_silence_nan(a, status);
++    }
++    return floatx80_round(a, status);
++}
++
++/*
++ * FMOVE.X to memory: a signaling NaN raises SNAN and is stored as a
++ * quiet NaN (MC68881/MC68882 USER'S MANUAL, 6.1.2).
++ */
++void HELPER(fstorex)(CPUM68KState *env, FPReg *res, FPReg *val)
++{
++    floatx80 a = val->d;
++
++    if (floatx80_is_signaling_nan(a, &env->fp_status)) {
++        float_raise(float_flag_invalid | float_flag_invalid_snan,
++                    &env->fp_status);
++        a = floatx80_silence_nan(a, &env->fp_status);
++    }
++    res->d = a;
++}
++
++void HELPER(fmove)(CPUM68KState *env, FPReg *res, FPReg *val)
++{
++    res->d = fp_round(val->d, &env->fp_status);
++}
++
+ void HELPER(fsround)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+     PREC_BEGIN(floatx80_precision_s);
+-    res->d = floatx80_round(val->d, &env->fp_status);
++    res->d = fp_round(val->d, &env->fp_status);
+     PREC_END();
+ }
+ 
+ void HELPER(fdround)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+     PREC_BEGIN(floatx80_precision_d);
+-    res->d = floatx80_round(val->d, &env->fp_status);
++    res->d = fp_round(val->d, &env->fp_status);
+     PREC_END();
+ }
+ 
+@@ -311,39 +345,39 @@ void HELPER(fdsqrt)(CPUM68KState *env, FPReg *res, FPReg *val)
+ 
+ void HELPER(fabs)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    res->d = floatx80_round(floatx80_abs(val->d), &env->fp_status);
++    res->d = fp_round(floatx80_abs(val->d), &env->fp_status);
+ }
+ 
+ void HELPER(fsabs)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+     PREC_BEGIN(floatx80_precision_s);
+-    res->d = floatx80_round(floatx80_abs(val->d), &env->fp_status);
++    res->d = fp_round(floatx80_abs(val->d), &env->fp_status);
+     PREC_END();
+ }
+ 
+ void HELPER(fdabs)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+     PREC_BEGIN(floatx80_precision_d);
+-    res->d = floatx80_round(floatx80_abs(val->d), &env->fp_status);
++    res->d = fp_round(floatx80_abs(val->d), &env->fp_status);
+     PREC_END();
+ }
+ 
+ void HELPER(fneg)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+-    res->d = floatx80_round(floatx80_chs(val->d), &env->fp_status);
++    res->d = fp_round(floatx80_chs(val->d), &env->fp_status);
+ }
+ 
+ void HELPER(fsneg)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+     PREC_BEGIN(floatx80_precision_s);
+-    res->d = floatx80_round(floatx80_chs(val->d), &env->fp_status);
++    res->d = fp_round(floatx80_chs(val->d), &env->fp_status);
+     PREC_END();
+ }
+ 
+ void HELPER(fdneg)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
+     PREC_BEGIN(floatx80_precision_d);
+-    res->d = floatx80_round(floatx80_chs(val->d), &env->fp_status);
++    res->d = fp_round(floatx80_chs(val->d), &env->fp_status);
+     PREC_END();
+ }
+ 
+@@ -485,6 +519,10 @@ void HELPER(ftst)(CPUM68KState *env, FPReg *val)
+     }
+ 
+     if (floatx80_is_any_nan(val->d)) {
++        if (floatx80_is_signaling_nan(val->d, &env->fp_status)) {
++            float_raise(float_flag_invalid | float_flag_invalid_snan,
++                        &env->fp_status);
++        }
+         cc |= FPSR_CC_A;
+     } else if (floatx80_is_infinity(val->d, &env->fp_status)) {
+         cc |= FPSR_CC_I;
+diff --git a/target/m68k/helper.h b/target/m68k/helper.h
+index 95d7b9a0d1..55b93e02a4 100644
+--- a/target/m68k/helper.h
++++ b/target/m68k/helper.h
+@@ -26,6 +26,8 @@ DEF_HELPER_2(redf32, f32, env, fp)
+ DEF_HELPER_2(redf64, f64, env, fp)
+ DEF_HELPER_2(reds32, s32, env, fp)
+ 
++DEF_HELPER_3(fmove, void, env, fp, fp)
++DEF_HELPER_3(fstorex, void, env, fp, fp)
+ DEF_HELPER_3(fsround, void, env, fp, fp)
+ DEF_HELPER_3(fdround, void, env, fp, fp)
+ DEF_HELPER_3(firound, void, env, fp, fp)
+diff --git a/target/m68k/softfloat.c b/target/m68k/softfloat.c
+index a0041ee72c..88ebcf95fb 100644
+--- a/target/m68k/softfloat.c
++++ b/target/m68k/softfloat.c
+@@ -240,7 +240,7 @@ floatx80 floatx80_lognp1(floatx80 a, float_status *status)
+ 
+     if (aExp == 0x7FFF) {
+         if ((uint64_t) (aSig << 1)) {
+-            propagateFloatx80NaNOneArg(a, status);
++            return propagateFloatx80NaNOneArg(a, status);
+         }
+         if (aSign) {
+             float_raise(float_flag_invalid, status);
+@@ -439,7 +439,7 @@ floatx80 floatx80_logn(floatx80 a, float_status *status)
+ 
+     if (aExp == 0x7FFF) {
+         if ((uint64_t) (aSig << 1)) {
+-            propagateFloatx80NaNOneArg(a, status);
++            return propagateFloatx80NaNOneArg(a, status);
+         }
+         if (aSign == 0) {
+             return floatx80_default_inf(0, status);
+@@ -605,7 +605,7 @@ floatx80 floatx80_log10(floatx80 a, float_status *status)
+ 
+     if (aExp == 0x7FFF) {
+         if ((uint64_t) (aSig << 1)) {
+-            propagateFloatx80NaNOneArg(a, status);
++            return propagateFloatx80NaNOneArg(a, status);
+         }
+         if (aSign == 0) {
+             return floatx80_default_inf(0, status);
+@@ -661,7 +661,7 @@ floatx80 floatx80_log2(floatx80 a, float_status *status)
+ 
+     if (aExp == 0x7FFF) {
+         if ((uint64_t) (aSig << 1)) {
+-            propagateFloatx80NaNOneArg(a, status);
++            return propagateFloatx80NaNOneArg(a, status);
+         }
+         if (aSign == 0) {
+             return floatx80_default_inf(0, status);
+diff --git a/target/m68k/translate.c b/target/m68k/translate.c
+index 3f18757281..27bdc4f974 100644
+--- a/target/m68k/translate.c
++++ b/target/m68k/translate.c
+@@ -908,20 +908,6 @@ static TCGv_ptr gen_fp_result_ptr(void)
+     return fp;
+ }
+ 
+-static void gen_fp_move(TCGv_ptr dest, TCGv_ptr src)
+-{
+-    TCGv t32;
+-    TCGv_i64 t64;
+-
+-    t32 = tcg_temp_new();
+-    tcg_gen_ld16u_i32(t32, src, offsetof(FPReg, l.upper));
+-    tcg_gen_st16_i32(t32, dest, offsetof(FPReg, l.upper));
+-
+-    t64 = tcg_temp_new_i64();
+-    tcg_gen_ld_i64(t64, src, offsetof(FPReg, l.lower));
+-    tcg_gen_st_i64(t64, dest, offsetof(FPReg, l.lower));
+-}
+-
+ static void gen_load_fp(DisasContext *s, int opsize, TCGv addr, TCGv_ptr fp,
+                         int index)
+ {
+@@ -997,6 +983,8 @@ static void gen_store_fp(DisasContext *s, int opsize, TCGv addr, TCGv_ptr fp,
+             gen_exception(s, s->base.pc_next, EXCP_FP_UNIMP);
+             break;
+         }
++        gen_helper_fstorex(tcg_env, gen_fp_result_ptr(), fp);
++        fp = gen_fp_result_ptr();
+         tcg_gen_ld16u_i32(tmp, fp, offsetof(FPReg, l.upper));
+         tcg_gen_shli_i32(tmp, tmp, 16);
+         tcg_gen_qemu_st_i32(tmp, addr, index, MO_TEUL);
+@@ -4993,7 +4981,7 @@ DISAS_INSN(fpu)
+     cpu_dest = gen_fp_ptr(REG(ext, 7));
+     switch (opmode) {
+     case 0: /* fmove */
+-        gen_fp_move(cpu_dest, cpu_src);
++        gen_helper_fmove(tcg_env, cpu_dest, cpu_src);
+         break;
+     case 0x40: /* fsmove */
+         gen_helper_fsround(tcg_env, cpu_dest, cpu_src);

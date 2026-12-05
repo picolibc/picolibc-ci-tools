@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Keith Packard <keithp@keithp.com>
+Date: Sat, 5 Dec 2026 17:30:51 +0000
+Subject: [PATCH 9/9] target/m68k: Fix FMOVE to memory and integer formats
+
+FMOVE from a floating-point register to memory or a data register:
+
+ - does not affect the condition codes (M68000 Family Programmer's
+   Reference Manual, FMOVE, Register-to-Memory). QEMU set them from the
+   source register, which could change the result of a following FBcc.
+
+ - in byte or word format to a data register replaced the whole
+   register instead of the low byte or word, and both byte and word
+   conversions wrapped values outside their range instead of
+   saturating them with OPERR.
+
+Convert to the destination size directly: values out of range and
+infinities give the largest integer of the same sign and OPERR, and a
+NaN gives the most significant bits of its significand with the SNAN
+bit set (MC68881/MC68882 User's Manual, 6.1.2 and 6.1.3), where QEMU
+returned 0x7fffffff.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Keith Packard <keithp@keithp.com>
+---
+ target/m68k/fpu_helper.c | 31 +++++++++++++++++++++++++++++--
+ target/m68k/helper.h     |  2 +-
+ target/m68k/translate.c  |  9 ++++++---
+ 3 files changed, 36 insertions(+), 6 deletions(-)
+
+diff --git a/target/m68k/fpu_helper.c b/target/m68k/fpu_helper.c
+index 016f0e3b2a..f3d9d134ff 100644
+--- a/target/m68k/fpu_helper.c
++++ b/target/m68k/fpu_helper.c
+@@ -54,9 +54,36 @@ static const floatx80 fpu_rom[128] = {
+     [0x3f] = make_floatx80_init(0x7525, 0xc46052028a20979bULL),  /* 10^4096  */
+ };
+ 
+-int32_t HELPER(reds32)(CPUM68KState *env, FPReg *val)
++/*
++ * FMOVE to a byte, word or long integer. A value out of range, or an
++ * infinity, gives the largest integer of the same sign and OPERR; a NaN
++ * gives the most significant bits of its significand, with the SNAN bit
++ * set (MC68881/MC68882 USER'S MANUAL, 6.1.2 and 6.1.3).
++ */
++int32_t HELPER(redint)(CPUM68KState *env, FPReg *val, uint32_t bits)
+ {
+-    return floatx80_to_int32(val->d, &env->fp_status);
++    float_status *status = &env->fp_status;
++    int32_t max = (int32_t)((1ULL << (bits - 1)) - 1);
++    int32_t min = -max - 1;
++    floatx80 a = val->d;
++    int flags;
++    int32_t r;
++
++    if (floatx80_is_any_nan(a)) {
++        if (floatx80_is_signaling_nan(a, status)) {
++            float_raise(float_flag_invalid | float_flag_invalid_snan, status);
++        } else {
++            float_raise(float_flag_invalid, status);
++        }
++        return (a.low | (1ULL << 62)) >> (64 - bits);
++    }
++    flags = get_float_exception_flags(status);
++    r = floatx80_to_int32(a, status);
++    if (r > max || r < min) {
++        set_float_exception_flags(flags | float_flag_invalid, status);
++        r = r < 0 ? min : max;
++    }
++    return r;
+ }
+ 
+ float32 HELPER(redf32)(CPUM68KState *env, FPReg *val)
+diff --git a/target/m68k/helper.h b/target/m68k/helper.h
+index 55b93e02a4..94e4f6aea7 100644
+--- a/target/m68k/helper.h
++++ b/target/m68k/helper.h
+@@ -24,7 +24,7 @@ DEF_HELPER_3(extf32, void, env, fp, f32)
+ DEF_HELPER_3(extf64, void, env, fp, f64)
+ DEF_HELPER_2(redf32, f32, env, fp)
+ DEF_HELPER_2(redf64, f64, env, fp)
+-DEF_HELPER_2(reds32, s32, env, fp)
++DEF_HELPER_3(redint, s32, env, fp, i32)
+ 
+ DEF_HELPER_3(fmove, void, env, fp, fp)
+ DEF_HELPER_3(fstorex, void, env, fp, fp)
+diff --git a/target/m68k/translate.c b/target/m68k/translate.c
+index 27bdc4f974..e6687c95f4 100644
+--- a/target/m68k/translate.c
++++ b/target/m68k/translate.c
+@@ -967,7 +967,8 @@ static void gen_store_fp(DisasContext *s, int opsize, TCGv addr, TCGv_ptr fp,
+     case OS_BYTE:
+     case OS_WORD:
+     case OS_LONG:
+-        gen_helper_reds32(tmp, tcg_env, fp);
++        gen_helper_redint(tmp, tcg_env, fp,
++                          tcg_constant_i32(8 << opsize));
+         tcg_gen_qemu_st_tl(tmp, addr, index, opsize | MO_TE);
+         break;
+     case OS_SINGLE:
+@@ -1029,7 +1030,10 @@ static int gen_ea_mode_fp(CPUM68KState *env, DisasContext *s, int mode,
+             case OS_BYTE:
+             case OS_WORD:
+             case OS_LONG:
+-                gen_helper_reds32(reg, tcg_env, fp);
++                tmp = tcg_temp_new();
++                gen_helper_redint(tmp, tcg_env, fp,
++                                  tcg_constant_i32(8 << opsize));
++                gen_partset_reg(opsize, reg, tmp);
+                 break;
+             case OS_SINGLE:
+                 gen_helper_redf32(reg, tcg_env, fp);
+@@ -4949,7 +4953,6 @@ DISAS_INSN(fpu)
+                       EA_STORE, IS_USER(s)) == -1) {
+             gen_addr_fault(s);
+         }
+-        gen_helper_ftst(tcg_env, cpu_src);
+         return;
+     case 4: /* fmove to control register.  */
+     case 5: /* fmove from control register.  */
