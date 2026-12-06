@@ -37,7 +37,7 @@ jobs:
       matrix:
         include:
           - variant: stable
-            target-list: "loongarch64-softmmu,m68k-softmmu"
+            target-list: "avr-softmmu,loongarch64-softmmu,m68k-softmmu"
             repository: qemu/qemu
             ref: v11.1.3
             patchdir: patches/qemu/11.1.3

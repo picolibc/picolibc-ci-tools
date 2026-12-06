@@ -1,0 +1,94 @@
+From b027f2861d7915072da7df2c9730ec21b734d7d2 Mon Sep 17 00:00:00 2001
+From: Keith Packard <keithp@keithp.com>
+Date: Sun, 6 Dec 2026 18:58:35 +0000
+Subject: [PATCH] hw/avr/atmega: Add an sram-size property
+
+Let the SRAM be made larger than the MCU's own, up to the end of the
+16-bit data address space, so test programs that need more than the
+chip's few KiB can run. The default stays the MCU's size.
+
+  -global ATmega2560.sram-size=0xfe00
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Keith Packard <keithp@keithp.com>
+---
+ hw/avr/atmega.c | 19 ++++++++++++++++---
+ hw/avr/atmega.h |  1 +
+ 2 files changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/hw/avr/atmega.c b/hw/avr/atmega.c
+index 280f613af3..1dd6fbb145 100644
+--- a/hw/avr/atmega.c
++++ b/hw/avr/atmega.c
+@@ -225,17 +225,29 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+     SysBusDevice *sbd;
+     char *devname;
+     size_t i;
++    uint64_t sram_size;
+ 
+     if (!s->xtal_freq_hz) {
+         error_setg(errp, "\"xtal-frequency-hz\" property must be provided.");
+         return;
+     }
+ 
++    /*
++     * The SRAM may be made larger than the MCU's own, up to the end of
++     * the 16-bit data address space, to give test programs more room.
++     */
++    sram_size = s->sram_size ? s->sram_size : mc->sram_size;
++    if (sram_size < mc->sram_size || mc->io_size + sram_size > 64 * KiB) {
++        error_setg(errp, "\"sram-size\" must be between %zu and %zu bytes",
++                   mc->sram_size, (size_t)(64 * KiB - mc->io_size));
++        return;
++    }
++
+     /* CPU */
+     object_initialize_child(OBJECT(dev), "cpu", &s->cpu, mc->cpu_type);
+ 
+     object_property_set_uint(OBJECT(&s->cpu), "init-sp",
+-                             mc->io_size + mc->sram_size - 1, &error_abort);
++                             mc->io_size + sram_size - 1, &error_abort);
+ 
+     qdev_realize(DEVICE(&s->cpu), NULL, &error_abort);
+     cpudev = DEVICE(&s->cpu);
+@@ -252,7 +264,7 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+      */
+     assert(mc->io_size == 0x100 || mc->io_size == 0x200);
+     if (mc->io_size >= TARGET_PAGE_SIZE) {
+-        memory_region_init_ram(&s->sram, OBJECT(dev), "sram", mc->sram_size,
++        memory_region_init_ram(&s->sram, OBJECT(dev), "sram", sram_size,
+                                &error_abort);
+         memory_region_add_subregion(get_system_memory(),
+                                     OFFSET_DATA + mc->io_size, &s->sram);
+@@ -267,7 +279,7 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+         vmstate_register_ram(&s->sram_io, dev);
+ 
+         memory_region_init_ram(&s->sram, OBJECT(dev), "sram",
+-                               mc->sram_size - sram_io_size, &error_abort);
++                               sram_size - sram_io_size, &error_abort);
+         memory_region_add_subregion(get_system_memory(),
+                                     OFFSET_DATA + TARGET_PAGE_SIZE, &s->sram);
+     }
+@@ -384,6 +396,7 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+ static const Property atmega_props[] = {
+     DEFINE_PROP_UINT64("xtal-frequency-hz", AtmegaMcuState,
+                        xtal_freq_hz, 0),
++    DEFINE_PROP_SIZE("sram-size", AtmegaMcuState, sram_size, 0),
+ };
+ 
+ static void atmega_class_init(ObjectClass *oc, const void *data)
+diff --git a/hw/avr/atmega.h b/hw/avr/atmega.h
+index 9ac4678231..e3413ab310 100644
+--- a/hw/avr/atmega.h
++++ b/hw/avr/atmega.h
+@@ -47,6 +47,7 @@ struct AtmegaMcuState {
+     AVRUsartState usart[USART_MAX];
+     AVRTimer16State timer[TIMER_MAX];
+     uint64_t xtal_freq_hz;
++    uint64_t sram_size;
+ };
+ 
+ #endif /* HW_AVR_ATMEGA_H */
+-- 
+2.55.0
+
