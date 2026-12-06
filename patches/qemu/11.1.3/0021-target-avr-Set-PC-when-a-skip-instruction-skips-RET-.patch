@@ -1,0 +1,58 @@
+From 95295b06f60dcb296005357508405dc8c75d04e2 Mon Sep 17 00:00:00 2001
+From: Keith Packard <keithp@keithp.com>
+Date: Sun, 6 Dec 2026 21:25:03 +0000
+Subject: [PATCH] target/avr: Set PC when a skip instruction skips RET or IJMP
+
+When CPSE, SBRC, SBRS, SBIC or SBIS skips an instruction that loads
+the PC at runtime (RET, RETI, IJMP, EIJMP, ICALL, EICALL), the
+translator ends the TB with DISAS_LOOKUP or DISAS_EXIT. tb_stop does
+not store the next PC for those exits, so on the skip path cpu_pc
+keeps a stale value, usually the start of the TB, and the guest loops
+forever. libgcc's __clzsi2 uses "sbrs; ret" and hangs this way.
+
+The AVR Instruction Set Manual (Microchip DS40002198B), section 6.101
+SBRS, gives "If Rr(b) == 1 then PC <- PC + 2 (or 3) else PC <- PC + 1":
+a skipped instruction has no effect and execution continues after it.
+Store the PC of the following instruction on the skip path.
+
+Not for upstream: written with AI assistance for picolibc CI.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Keith Packard <keithp@keithp.com>
+---
+ target/avr/translate.c | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/target/avr/translate.c b/target/avr/translate.c
+index 3c57606097..cb37f50b43 100644
+--- a/target/avr/translate.c
++++ b/target/avr/translate.c
+@@ -2727,7 +2727,24 @@ static void avr_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
+ 
+     if (skip_label) {
+         canonicalize_skip(ctx);
+-        gen_set_label(skip_label);
++
++        if (ctx->base.is_jmp == DISAS_LOOKUP ||
++            ctx->base.is_jmp == DISAS_EXIT) {
++            /*
++             * The skipped insn sets cpu_pc at runtime (RET, RETI, IJMP,
++             * EIJMP, ICALL, EICALL).  tb_stop does not store npc for
++             * these exits, so when the insn is skipped, cpu_pc must be
++             * set here to the instruction following it.
++             */
++            TCGLabel *done_label = gen_new_label();
++
++            tcg_gen_br(done_label);
++            gen_set_label(skip_label);
++            tcg_gen_movi_tl(cpu_pc, ctx->npc);
++            gen_set_label(done_label);
++        } else {
++            gen_set_label(skip_label);
++        }
+ 
+         switch (ctx->base.is_jmp) {
+         case DISAS_NORETURN:
+-- 
+2.55.0
+
