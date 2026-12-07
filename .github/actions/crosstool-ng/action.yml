@@ -5,6 +5,9 @@ inputs:
   ref:
     description: crosstool-ng commit to build
     required: true
+  path:
+    description: directory to check crosstool-ng out into, also names its install prefix under .local
+    default: crosstool-ng
 
 runs:
   using: composite
@@ -18,22 +21,24 @@ runs:
       with:
         repository: crosstool-ng/crosstool-ng
         ref: ${{ inputs.ref }}
-        path: crosstool-ng
+        path: ${{ inputs.path }}
 
+    # patches/crosstool-ng/<ref> holds the patches for each ref
     - name: "Apply patches"
       shell: bash
       run: |
-        cd crosstool-ng
-        if [ -d "${{ github.workspace }}/patches/crosstool-ng" ] && [ "$(ls -A ${{ github.workspace }}/patches/crosstool-ng)" ]; then
-          git apply ${{ github.workspace }}/patches/crosstool-ng/*.patch
+        cd "${{ inputs.path }}"
+        patches="${{ github.workspace }}/patches/crosstool-ng/${{ inputs.ref }}"
+        if [ -d "$patches" ] && [ "$(ls -A "$patches")" ]; then
+          git apply "$patches"/*.patch
         fi
 
     - name: Build crosstool-ng
       shell: bash
       run: |
-        cd crosstool-ng
+        cd "${{ inputs.path }}"
         ./bootstrap
-        ./configure --prefix="${{ github.workspace }}/.local/"
+        ./configure --prefix="${{ github.workspace }}/.local/${{ inputs.path }}"
         make
         make install
-        echo "${{ github.workspace }}/.local/bin" >> "$GITHUB_PATH"
+        echo "${{ github.workspace }}/.local/${{ inputs.path }}/bin" >> "$GITHUB_PATH"

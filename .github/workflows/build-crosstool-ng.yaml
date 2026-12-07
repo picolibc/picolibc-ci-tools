@@ -10,6 +10,7 @@ on:
       - '.github/workflows/build-crosstool-ng.yaml'
       - '.github/actions/crosstool-ng/**'
       - 'configs/crosstool-ng/**'
+      - 'configs/crosstool-ng-next'
       - 'patches/binutils/**'
       - 'patches/crosstool-ng/**'
       - 'patches/gcc/**'
@@ -23,6 +24,7 @@ on:
       - '.github/workflows/build-crosstool-ng.yaml'
       - '.github/actions/crosstool-ng/**'
       - 'configs/crosstool-ng/**'
+      - 'configs/crosstool-ng-next'
       - 'patches/binutils/**'
       - 'patches/crosstool-ng/**'
       - 'patches/gcc/**'
@@ -40,8 +42,12 @@ concurrency:
 permissions:
     contents: write
 
+# Toolchains build with crosstool-ng CT_NG_REF, or CT_NG_REF_NEXT when
+# listed in configs/crosstool-ng-next. patches/crosstool-ng/<ref> holds
+# the crosstool-ng patches for each ref.
 env:
   CT_NG_REF: 70c2b00ad79a0a21a48e5a0eedc9f91c374af21d
+  CT_NG_REF_NEXT: f1a846afb814adb19104cad04c4a0b8d8c052618
   PLATFORM: "linux-amd64"
   # Release caching the source tarballs, so builds don't depend on the
   # upstream mirrors
@@ -63,10 +69,29 @@ jobs:
         with:
           ref: ${{ env.CT_NG_REF }}
 
+      - uses: ./.github/actions/crosstool-ng
+        with:
+          ref: ${{ env.CT_NG_REF_NEXT }}
+          path: crosstool-ng-next
+
+      # Digests from both crosstool-ng packages dirs
+      - name: Merge crosstool-ng packages
+        run: |
+          mkdir -p ct-ng-packages
+          cp -rn crosstool-ng/packages/. ct-ng-packages/
+          cp -rn crosstool-ng-next/packages/. ct-ng-packages/
+
       - name: List toolchains
         id: toolchains
         run: |
-          echo "toolchains=$(ls configs/crosstool-ng | grep -vx local.config | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+          for toolchain in $(ls configs/crosstool-ng | grep -vx local.config); do
+            ref="$CT_NG_REF"
+            if grep -qxF "$toolchain" configs/crosstool-ng-next 2>/dev/null; then
+              ref="$CT_NG_REF_NEXT"
+            fi
+            jq -nc --arg toolchain "$toolchain" --arg ref "$ref" '{$toolchain, $ref}'
+          done | jq -sc . > toolchains.json
+          echo "toolchains=$(cat toolchains.json)" >> "$GITHUB_OUTPUT"
 
       - name: Fetch cached sources
         env:
@@ -81,7 +106,7 @@ jobs:
           : > invalid
           for f in cache/*; do
             [ -f "$f" ] || continue
-            read -r status name < <(./scripts/verify_sources.sh crosstool-ng/packages "$f")
+            read -r status name < <(./scripts/verify_sources.sh ct-ng-packages "$f")
             echo "$status $name"
             case "$status" in
             ok) mv "$f" src/ ;;
@@ -94,12 +119,16 @@ jobs:
           TOOLCHAINS: ${{ steps.toolchains.outputs.toolchains }}
         run: |
           export CONFIG_=CT_
-          toolchains=$(echo "$TOOLCHAINS" | jq -r '.[]')
-          for toolchain in $toolchains; do
+          echo "$TOOLCHAINS" | jq -r '.[] | "\(.toolchain) \(.ref)"' > toolchains
+          while read -r toolchain ref <&3; do
+            ctng="${{ github.workspace }}/.local/crosstool-ng/bin/ct-ng"
+            if [ "$ref" = "$CT_NG_REF_NEXT" ]; then
+              ctng="${{ github.workspace }}/.local/crosstool-ng-next/bin/ct-ng"
+            fi
             ./scripts/merge_config.sh -m ./configs/crosstool-ng/$toolchain ./configs/crosstool-ng/local.config
-            ct-ng defconfig DEFCONFIG=.config
-            ct-ng source
-          done
+            "$ctng" defconfig DEFCONFIG=.config
+            "$ctng" source
+          done 3< toolchains
           ls .build/tarballs > needed
           test -s needed
 
@@ -109,7 +138,7 @@ jobs:
           while read -r name; do
             cp "src/$name" sources/
           done < needed
-          ./scripts/verify_sources.sh crosstool-ng/packages sources/*
+          ./scripts/verify_sources.sh ct-ng-packages sources/*
 
       - name: Upload sources
         uses: actions/upload-artifact@v4
@@ -146,14 +175,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: ${{ fromJSON(needs.sources.outputs.toolchains) }}
+        include: ${{ fromJSON(needs.sources.outputs.toolchains) }}
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: ./.github/actions/crosstool-ng
         with:
-          ref: ${{ env.CT_NG_REF }}
+          ref: ${{ matrix.ref }}
 
       - uses: actions/download-artifact@v4
         with:
